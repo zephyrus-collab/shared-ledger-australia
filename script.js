@@ -62,20 +62,22 @@ export function shareRows(e, me) {
   const lines = e.lines || [];
   if (!lines.length) {
     const c = myCost(e, me);
-    return c > 0 ? [{ detail: "", cents: c }] : [];
+    return c > 0 ? [{ detail: "", cents: c, category: e.category || UNCATEGORIZED }] : [];
   }
+  const entryCat = e.category || UNCATEGORIZED;
   const items = lines.map((l) => ({
     detail: l.name,
     cents: l.cents,
+    category: l.category || entryCat,
     who: l.owner === "shared" ? "shared" : l.owner === e.paidBy ? "payer" : "other",
   }));
   const sum = (who) => items.filter((i) => i.who === who).reduce((a, i) => a + i.cents, 0);
   const restPayer = e.payerPersonalCents - sum("payer");
   const restOther = e.otherPersonalCents - sum("other");
   const restShared = sharedCents(e) - sum("shared");
-  if (restShared > 0) items.push({ detail: "其他", cents: restShared, who: "shared" });
-  if (restPayer > 0) items.push({ detail: "其他", cents: restPayer, who: "payer" });
-  if (restOther > 0) items.push({ detail: "其他", cents: restOther, who: "other" });
+  if (restShared > 0) items.push({ detail: "其他", cents: restShared, category: entryCat, who: "shared" });
+  if (restPayer > 0) items.push({ detail: "其他", cents: restPayer, category: entryCat, who: "payer" });
+  if (restOther > 0) items.push({ detail: "其他", cents: restOther, category: entryCat, who: "other" });
 
   // 先給每個共同項目一半（無條件捨去），再把對方還沒分完的 1 分補到單數項目
   const shared = items.filter((i) => i.who === "shared");
@@ -90,7 +92,7 @@ export function shareRows(e, me) {
       let cents;
       if (i.who === "shared") cents = iPaid ? i.cents - i.otherShare : i.otherShare;
       else cents = (i.who === "payer") === iPaid ? i.cents : 0;
-      return { detail: i.detail, cents };
+      return { detail: i.detail, cents, category: i.category };
     })
     .filter((i) => i.cents > 0);
 }
@@ -128,7 +130,7 @@ const slashDate = (date) => date.replaceAll("-", "/");
 export function spendRows(entries, me, from, to) {
   return entries
     .filter((e) => !e.deletedAt && e.kind === "expense")
-    .flatMap((e) => shareRows(e, me).map((r, index) => ({ date: e.date, item: e.item, detail: r.detail, cents: r.cents, order: ms(e.createdAt), index })))
+    .flatMap((e) => shareRows(e, me).map((r, index) => ({ date: e.date, item: e.item, detail: r.detail, category: r.category, cents: r.cents, order: ms(e.createdAt), index })))
     .filter((r) => (!from || r.date >= from) && (!to || r.date <= to))
     .sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.index - b.index);
 }
@@ -139,7 +141,178 @@ export function toTsv(rows) {
     const one = String(s).replace(/[\t\r\n]+/g, " ");
     return /^[=+\-@]/.test(one) ? ` ${one}` : one;
   };
-  return ["日期\t項目\t細項\t金額", ...rows.map((r) => `${r.date}\t${clean(r.item)}\t${clean(r.detail)}\t${centsPlain(r.cents)}`)].join("\r\n");
+  return ["日期\t項目\t細項\t分類\t金額", ...rows.map((r) => `${r.date}\t${clean(r.item)}\t${clean(r.detail)}\t${r.category ?? ""}\t${centsPlain(r.cents)}`)].join("\r\n");
+}
+
+/** 我的花費排序：key 為 date 或 amount，dir 為 asc 或 desc */
+export function sortSpendRows(rows, sort) {
+  const base = (a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.index - b.index;
+  const list = [...rows];
+  if (sort.key === "amount") list.sort((a, b) => (sort.dir === "asc" ? a.cents - b.cents : b.cents - a.cents) || base(a, b));
+  else list.sort((a, b) => (sort.dir === "desc" ? -base(a, b) : base(a, b)));
+  return list;
+}
+
+// ---------- 隱私（畫面隱藏，第 5.7 節）----------
+
+/** 這筆對 me 是否可見：付款人自己的整筆個人消費，另一人看不到 */
+export function isVisibleTo(e, me) {
+  if (e.kind !== "expense" || e.paidBy === me) return true;
+  return e.payerPersonalCents < e.totalCents;
+}
+
+/** me 看到的版本：拿掉付款人的個人部分。欠款和 me 的花費不變。 */
+export function viewFor(e, me) {
+  if (e.kind !== "expense" || e.paidBy === me || !e.payerPersonalCents) return e;
+  return {
+    ...e,
+    totalCents: e.totalCents - e.payerPersonalCents,
+    payerPersonalCents: 0,
+    lines: (e.lines || []).filter((l) => l.owner !== e.paidBy),
+    partial: true,
+  };
+}
+
+/** 含付款人個人部分的帳目，只有付款人能修改 */
+export function canEditBy(e, me) {
+  return e.kind !== "expense" || e.paidBy === me || !e.payerPersonalCents;
+}
+
+// ---------- 分類（第 5.8 節）----------
+
+export const CATEGORIES = ["飲食", "日用品", "交通", "房租水電", "通訊", "衣物", "醫療", "娛樂", "其他"];
+export const UNCATEGORIZED = "未分類";
+
+// 商品或服務的關鍵字優先於商店名稱，例如「Coles 衛生紙」選日用品
+const ITEM_WORDS = {
+  飲食: ["cafe", "coffee", "pizza", "egg", "fruit", "apple", "banana", "orange", "grape", "strawberry", "blueberry", "kiwi", "mango", "watermelon",
+    "牛奶", "麵包", "雞蛋", "蛋", "水果", "蘋果", "香蕉", "橘子", "柳橙", "葡萄", "草莓", "藍莓", "奇異果", "芒果", "西瓜", "哈密瓜", "桃子", "梨",
+    "披薩", "比薩", "早餐", "午餐", "晚餐", "咖啡", "飲料"],
+  日用品: ["wet wipes", "paper towel", "tissue", "衛生紙", "濕紙巾", "廚房紙巾", "紙巾", "洗衣精", "洗髮精", "沐浴乳", "牙膏"],
+  交通: ["go card", "公車", "火車", "加油", "油錢", "停車"],
+  房租水電: ["rent", "bond", "房租", "押金", "電費", "水費", "瓦斯"],
+  通訊: ["sim", "網路", "話費", "手機"],
+  衣物: ["衣服", "外套", "褲", "鞋", "襪", "帽"],
+  醫療: ["診所", "藥", "看醫生"],
+  娛樂: ["netflix", "spotify", "電影", "門票", "遊樂"],
+};
+const STORE_WORDS = {
+  飲食: ["coles", "woolworths", "aldi", "iga", "mcdonald's", "mcdonalds", "kfc", "domino's", "dominos", "超市"],
+  日用品: ["kmart", "big w", "bunnings"],
+  交通: ["uber", "didi", "translink", "ampol", "bp", "shell"],
+  房租水電: ["agl", "origin"],
+  通訊: ["telstra", "optus", "vodafone", "amaysim", "boost"],
+  衣物: ["uniqlo", "h&m"],
+  醫療: ["chemist warehouse", "priceline"],
+};
+
+function compileWords(table) {
+  return Object.entries(table)
+    .flatMap(([cat, words]) => words.map((w) => {
+      const word = w.toLowerCase();
+      // 英文以完整單字比對（可加 s），避免 rent 比對到 parent
+      const test = /^[\x00-\x7f]+$/.test(word)
+        ? new RegExp(`(?<![a-z])${word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:s|es)?(?![a-z])`)
+        : null;
+      return { word, cat, test };
+    }))
+    .sort((a, b) => b.word.length - a.word.length);
+}
+const ITEM_RULES = compileWords(ITEM_WORDS);
+const STORE_RULES = compileWords(STORE_WORDS);
+
+export const normName = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+export function keywordCategory(name) {
+  const n = normName(name);
+  if (!n) return null;
+  for (const rules of [ITEM_RULES, STORE_RULES]) {
+    for (const r of rules) if (r.test ? r.test.test(n) : n.includes(r.word)) return r.cat;
+  }
+  return null;
+}
+
+/** 從看得到的帳目學習：同名項目使用最近一次的分類 */
+export function buildLearned(entries) {
+  const map = new Map();
+  const list = entries.filter((e) => e.kind === "expense").sort((a, b) => ms(a.updatedAt) - ms(b.updatedAt));
+  for (const e of list) {
+    if (CATEGORIES.includes(e.category)) map.set(normName(e.item), e.category);
+    for (const l of e.lines || []) if (CATEGORIES.includes(l.category)) map.set(normName(l.name), l.category);
+  }
+  return map;
+}
+
+export function suggestFor(name, learned) {
+  const n = normName(name);
+  if (!n) return null;
+  return learned.get(n) ?? keywordCategory(n);
+}
+
+/**
+ * 自動分類。fixedEntryCat 是使用者已選好的大標題分類（沒有就傳 null）。
+ * 回傳大標題分類和每個細項的分類。
+ */
+export function autoCategories(item, lines, learned, fixedEntryCat = null) {
+  const own = lines.map((l) => suggestFor(l.name, learned));
+  let entryCat = fixedEntryCat || suggestFor(item, learned);
+  if (!entryCat) {
+    let best = -1;
+    lines.forEach((l, i) => { if (own[i] && (l.cents || 0) > best) { best = l.cents || 0; entryCat = own[i]; } });
+  }
+  entryCat = entryCat || "其他";
+  return { entryCat, lineCats: own.map((c) => c || entryCat) };
+}
+
+export function categoryTotals(rows) {
+  const m = new Map();
+  for (const r of rows) m.set(r.category, (m.get(r.category) || 0) + r.cents);
+  return [...m].map(([category, cents]) => ({ category, cents })).sort((a, b) => b.cents - a.cents);
+}
+
+// ---------- 週（第 5.9 節）----------
+
+function parseDate(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+export function addDays(s, n) {
+  const d = parseDate(s);
+  d.setDate(d.getDate() + n);
+  return localDate(d);
+}
+
+/** 該日所在週的週一 */
+export function weekStart(s) {
+  const d = parseDate(s);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return localDate(d);
+}
+
+export function weekRange(offset, now = new Date()) {
+  const from = addDays(weekStart(localDate(now)), offset * 7);
+  return { from, to: addDays(from, 6) };
+}
+
+/** from 為空時，從第一筆的週一開始；to 為空時到今天。完整週：7 天都在範圍內且已經過去。 */
+export function weekStats(rows, from, to, today) {
+  if (!from) {
+    if (!rows.length) return { weeks: [], complete: 0, avg: null, from: "", to: to || today };
+    from = weekStart(rows.reduce((m, r) => (r.date < m ? r.date : m), rows[0].date));
+  }
+  if (!to) to = today;
+  const weeks = [];
+  for (let ws = weekStart(from); ws <= to; ws = addDays(ws, 7)) {
+    const we = addDays(ws, 6);
+    const lo = ws < from ? from : ws;
+    const hi = we > to ? to : we;
+    const cents = rows.filter((r) => r.date >= lo && r.date <= hi).reduce((a, r) => a + r.cents, 0);
+    weeks.push({ start: ws, end: we, cents, complete: ws >= from && we <= to && we < today });
+  }
+  const full = weeks.filter((w) => w.complete);
+  const avg = full.length ? Math.round(full.reduce((a, w) => a + w.cents, 0) / full.length) : null;
+  return { weeks, complete: full.length, avg, from, to };
 }
 
 /** CSV 欄位：處理引號，並阻止 Excel 執行公式 */
@@ -226,7 +399,9 @@ const S = {
   formDirty: false,
   formKey: null,
   historyOpen: false,
-  spend: { preset: "month", from: "", to: "", draftFrom: "", draftTo: "", error: "" },
+  historySort: "date",
+  spend: { preset: "month", from: "", to: "", draftFrom: "", draftTo: "", error: "", sort: { key: "date", dir: "asc" } },
+  analysis: { preset: "month", from: "", to: "", draftFrom: "", draftTo: "", error: "" },
 };
 
 let fb = null; // Firebase 模組
@@ -241,8 +416,18 @@ const otherUid = () => memberIds().find((id) => id !== me()) ?? null;
 const memberName = (uid) => S.members[uid]?.name || "對方";
 const nameOf = (uid) => (uid === me() ? "你" : uid === null ? "對方" : memberName(uid));
 const otherName = () => memberName(otherUid());
-const activeEntries = () => S.entries.filter((e) => !e.deletedAt);
-const findEntry = (id) => S.entries.find((e) => e.id === id);
+// 畫面上一律使用「我看得到的版本」（第 5.7 節）；欠款仍用原始資料計算
+let viewCache = { src: null, me: null, list: [] };
+function views() {
+  if (viewCache.src !== S.entries || viewCache.me !== me()) {
+    viewCache = { src: S.entries, me: me(), list: S.entries.filter((e) => isVisibleTo(e, me())).map((e) => viewFor(e, me())) };
+  }
+  return viewCache.list;
+}
+const activeEntries = () => views().filter((e) => !e.deletedAt);
+const findEntry = (id) => views().find((e) => e.id === id);
+const findRaw = (id) => S.entries.find((e) => e.id === id);
+const canEdit = (e) => canEditBy(findRaw(e.id) ?? e, me());
 const tooManyMembers = () => memberIds().length > 2;
 
 function compareEntries(a, b) {
@@ -357,8 +542,8 @@ function saveErrorText(err) {
 /** 比對舊帳與新內容，以「人」記錄變動 */
 export function diffEntry(before, after, people) {
   const changes = [];
-  for (const field of ["paidBy", "totalCents", "item", "date"]) {
-    if (before[field] !== after[field]) changes.push({ field, from: before[field], to: after[field] });
+  for (const field of ["paidBy", "totalCents", "item", "date", "category"]) {
+    if ((before[field] ?? null) !== (after[field] ?? null)) changes.push({ field, from: before[field] ?? null, to: after[field] ?? null });
   }
   const personal = (e, uid) => {
     if (uid === null) return e.otherPersonalCents; // 對方尚未登入時，付款人一定是自己
@@ -382,11 +567,11 @@ export function diffEntry(before, after, people) {
 }
 
 function linesText(e) {
-  return JSON.stringify((e.lines || []).map((l) => [l.name, l.cents, l.owner]));
+  return JSON.stringify((e.lines || []).map((l) => [l.name, l.cents, l.owner, l.category ?? null]));
 }
 
 function sameContent(a, b) {
-  return linesText(a) === linesText(b) && (a.note || "") === (b.note || "") && ["paidBy", "totalCents", "payerPersonalCents", "otherPersonalCents", "item", "date"].every((k) => a[k] === b[k]);
+  return linesText(a) === linesText(b) && (a.note || "") === (b.note || "") && (a.category ?? null) === (b.category ?? null) && ["paidBy", "totalCents", "payerPersonalCents", "otherPersonalCents", "item", "date"].every((k) => a[k] === b[k]);
 }
 
 const entryRef = (id) => fb.doc(db, "entries", id);
@@ -492,7 +677,7 @@ function entryRow(e) {
     h("span", { class: "row-date" }, shortDate(e.date)),
     h("div", {},
       h("div", { class: "row-title" }, title, edited ? h("span", { class: "tag" }, "已修改") : null),
-      e.kind === "expense" ? h("div", { class: "row-meta" }, `${nameOf(e.paidBy)}付 ${formatMoney(e.totalCents)}`) : null,
+      e.kind === "expense" ? h("div", { class: "row-meta" }, `${nameOf(e.paidBy)}付 ${formatMoney(e.totalCents)}${e.category ? ` · ${e.category}` : ""}`) : null,
       e.note ? h("div", { class: "row-note" }, e.note) : null,
       h("div", { class: `row-effect${effect.quiet ? " quiet" : ""}` }, effect.text),
     ),
@@ -518,7 +703,12 @@ function renderHome() {
 
 function renderHistory() {
   const page = $("page-history");
-  const head = h("div", { class: "page-head" }, h("h1", {}, "歷史紀錄"));
+  const sortBtn = (key, label) => h("button", {
+    class: "btn", type: "button", "aria-pressed": String(S.historySort === key),
+    onclick: () => { S.historySort = key; renderHistory(); },
+  }, label);
+  const head = h("div", { class: "page-head" }, h("h1", {}, "歷史紀錄"),
+    h("div", { class: "toggle", role: "group", "aria-label": "排序" }, sortBtn("date", "依日期"), sortBtn("amount", "依金額")));
   if (!S.entriesLoaded) { page.replaceChildren(head, loadingBlock()); return; }
   const list = activeEntries();
   const groups = new Map();
@@ -527,12 +717,13 @@ function renderHistory() {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(e);
   }
-  const deleted = S.entries.filter((e) => e.deletedAt).sort((a, b) => ms(b.deletedAt) - ms(a.deletedAt));
+  const deleted = views().filter((e) => e.deletedAt).sort((a, b) => ms(b.deletedAt) - ms(a.deletedAt));
   const body = [head];
   if (!list.length) body.push(h("p", { class: "muted empty" }, "還沒有帳目。"));
   for (const [key, items] of groups) {
     const [y, m] = key.split("-");
-    body.push(h("h2", { class: "month-head" }, `${y} 年 ${Number(m)} 月`), h("ul", { class: "ledger" }, items.map(entryRow)));
+    const sorted = S.historySort === "amount" ? [...items].sort((a, b) => b.totalCents - a.totalCents || compareEntries(a, b)) : items;
+    body.push(h("h2", { class: "month-head" }, `${y} 年 ${Number(m)} 月`), h("ul", { class: "ledger" }, sorted.map(entryRow)));
   }
   if (deleted.length) {
     const details = h("details", { class: "deleted", open: S.historyOpen, ontoggle: (ev) => { S.historyOpen = ev.target.open; } },
@@ -542,7 +733,7 @@ function renderHistory() {
           h("div", { class: "row-title" }, `${e.item || "還款"} ${formatMoney(e.totalCents)}`),
           h("div", { class: "row-meta" }, `${nameOf(e.deletedBy)}於 ${timeText(e.deletedAt)} 刪除`),
         ),
-        h("button", { class: "btn", type: "button", disabled: !navigator.onLine, onclick: () => restore(e.id) }, "復原"),
+        canEdit(e) ? h("button", { class: "btn", type: "button", disabled: !navigator.onLine, onclick: () => restore(e.id) }, "復原") : null,
       )))),
     );
     body.push(details);
@@ -597,6 +788,13 @@ function renderExpenseForm(entry) {
   const lineNames = h("datalist", { id: "line-suggestions" },
     [...new Set(activeEntries().flatMap((e) => (e.lines || []).map((l) => l.name)))].slice(0, 50).map((v) => h("option", { value: v })));
   const linesBox = h("div", { class: "lines" });
+  const learned = buildLearned(views());
+  const catOptions = () => CATEGORIES.map((c) => h("option", { value: c }, c));
+  const catSel = h("select", { id: "f-cat", class: "select", "aria-label": "分類" }, catOptions());
+  let catTouched = Boolean(entry?.category);
+  if (entry?.category) catSel.value = entry.category;
+  // 使用者選擇時先標記，避免表單的自動分類把它改回去
+  for (const ev of ["input", "change"]) catSel.addEventListener(ev, () => { catTouched = true; });
 
   function addLine(line = {}, focus = true) {
     const ownerValue = line.owner === undefined || line.owner === "shared" ? "shared" : line.owner === me() ? "me" : "other";
@@ -610,7 +808,10 @@ function renderExpenseForm(entry) {
       h("option", { value: "other" }, otherName()),
     );
     owner.value = ownerValue;
-    const row = h("div", { class: "line" }, name, cents, owner,
+    const cat = h("select", { class: "line-cat select", "aria-label": "細項分類" }, catOptions());
+    if (line.category) { cat.value = line.category; cat.dataset.touched = "1"; }
+    for (const ev of ["input", "change"]) cat.addEventListener(ev, () => { cat.dataset.touched = "1"; });
+    const row = h("div", { class: "line" }, name, cents, owner, cat,
       h("button", { class: "line-remove", type: "button", "aria-label": "移除這個細項", onclick: () => { row.remove(); onInput(); } }, "×"));
     linesBox.append(row);
     if (focus) name.focus();
@@ -619,6 +820,7 @@ function renderExpenseForm(entry) {
   const addLineBtn = h("button", { class: "btn wide", type: "button", onclick: () => { addLine(); onInput(); } }, "＋ 加細項");
   const linesSection = h("div", { class: "lines-section" }, linesBox, addLineBtn);
   const preview = h("div", { class: "preview", "aria-live": "polite" });
+  const proxyHint = h("p", { class: "hint", role: "status", hidden: true });
   const errorEl = h("p", { class: "error form-error", role: "alert", hidden: true });
   const saveBtn = h("button", { class: "btn primary wide large", type: "submit", "data-save": "" }, "儲存");
 
@@ -641,7 +843,7 @@ function renderExpenseForm(entry) {
       if (!name) { lineProblem = "請輸入細項名稱。"; continue; }
       const picked = m === "mixed" ? row.querySelector(".line-owner").value : { shared: "shared", mine: "me", theirs: "other" }[m];
       const owner = picked === "shared" ? "shared" : picked === "me" ? me() : other;
-      lines.push({ name, cents, owner });
+      lines.push({ name, cents, owner, category: row.querySelector(".line-cat").value });
       if (picked === "me") mine += cents;
       if (picked === "other") theirs += cents;
     }
@@ -686,10 +888,30 @@ function renderExpenseForm(entry) {
       if (shared % 2) preview.append(h("span", { class: "muted small preview-line" }, "多出的 1 分由付款人吸收"));
     }
     saveBtn.dataset.invalid = problem ? "1" : "";
+    // 幫對方代記他自己的東西時，提醒儲存後自己看不到（第 5.7 節）
+    const payerIsOther = paidByValue() !== me();
+    const m = modeValue();
+    let hint = "";
+    if (payerIsOther && m === "theirs") hint = `儲存後你將看不到這筆，只有${otherName()}看得到。`;
+    else if (payerIsOther && m === "mixed" && theirs > 0) hint = `儲存後你將看不到${otherName()}的個人細項。`;
+    proxyHint.textContent = hint;
+    proxyHint.hidden = !hint;
     syncSaveButtons();
   }
 
-  const onInput = () => { S.formDirty = true; refresh(); };
+  /** 依名稱自動選分類；使用者手動選過的不改 */
+  function applyAutoCategories() {
+    const rows = [...linesBox.querySelectorAll(".line")];
+    const data = rows.map((row) => ({ name: row.querySelector(".line-name").value, cents: parseMoney(row.querySelector(".line-cents").value) || 0 }));
+    const { entryCat, lineCats } = autoCategories(item.value, data, learned, catTouched ? catSel.value : null);
+    if (!catTouched) catSel.value = entryCat;
+    rows.forEach((row, i) => {
+      const sel = row.querySelector(".line-cat");
+      if (!sel.dataset.touched) sel.value = lineCats[i];
+    });
+  }
+
+  const onInput = () => { S.formDirty = true; applyAutoCategories(); refresh(); };
 
   async function submit(ev) {
     ev.preventDefault();
@@ -713,6 +935,7 @@ function renderExpenseForm(entry) {
       date: date.value,
       lines,
       note: noteInput.value.trim(),
+      category: catSel.value,
     };
     if (entry && (!S.formDirty || sameContent(entry, content))) {
       S.formDirty = false;
@@ -729,8 +952,9 @@ function renderExpenseForm(entry) {
       if (entry) await updateEntry(entryId, historyId, content, baseUpdatedAt);
       else await createEntry(entryId, historyId, content);
       S.formDirty = false;
-      location.replace(entry ? `#entry/${entryId}` : "#home");
-      toast("已儲存");
+      const visible = isVisibleTo(content, me());
+      location.replace(entry && visible ? `#entry/${entryId}` : "#home");
+      toast(visible ? "已儲存" : `已儲存。這筆只有${otherName()}看得到。`);
     } catch (err) {
       saveBtn.textContent = "儲存";
       syncSaveButtons();
@@ -767,6 +991,7 @@ function renderExpenseForm(entry) {
     ),
     field("總金額", total),
     field("項目", item),
+    field("分類", catSel),
     field("日期", date),
     field("整張單的備註（選填）", noteInput),
     h("fieldset", { class: "choice" }, h("legend", {}, "這筆是？"),
@@ -777,6 +1002,7 @@ function renderExpenseForm(entry) {
         { value: "mixed", label: "混合" },
       ], mode, onInput, true),
     ),
+    proxyHint,
     linesSection,
     suggestions,
     lineNames,
@@ -800,13 +1026,14 @@ function renderExpenseForm(entry) {
   page.querySelectorAll('input[name="mode"]').forEach((el) => el.addEventListener("change", () => {
     if (modeValue() === "mixed" && !linesBox.querySelector(".line")) { addLine(); refresh(); }
   }));
+  applyAutoCategories();
   refresh();
   if (!entry) total.focus();
 }
 
 // ---------- 明細 ----------
 
-const FIELD_LABEL = { paidBy: "付款人", totalCents: "總金額", item: "項目", date: "日期", owedCents: "這筆應付" };
+const FIELD_LABEL = { paidBy: "付款人", totalCents: "總金額", item: "項目", date: "日期", owedCents: "這筆應付", category: "分類" };
 
 function changeText(c, kind) {
   if (c.field === "personal") return `${nameOf(c.personUid)}的個人用品 ${formatMoney(c.from)} → ${formatMoney(c.to)}`;
@@ -815,6 +1042,7 @@ function changeText(c, kind) {
     const label = c.field === "totalCents" && kind === "repayment" ? "金額" : FIELD_LABEL[c.field];
     return `${label} ${formatMoney(c.from)} → ${formatMoney(c.to)}`;
   }
+  if (c.field === "category") return `分類 ${c.from || UNCATEGORIZED} → ${c.to || UNCATEGORIZED}`;
   if (c.field === "note") return `備註 ${c.from || "（空白）"} → ${c.to || "（空白）"}`;
   if (c.field === "lines") return `細項 ${linesSummary(c.from)} → ${linesSummary(c.to)}`;
   if (c.field === "item") return `${kind === "repayment" ? "備註" : "項目"} ${c.from || "（空白）"} → ${c.to || "（空白）"}`;
@@ -828,12 +1056,31 @@ function ownerLabel(owner) {
 
 function linesSummary(lines) {
   if (!lines?.length) return "（沒有）";
-  return lines.map((l) => `${l.name} ${formatMoney(l.cents)}（${ownerLabel(l.owner)}）`).join("、");
+  return lines.map((l) => `${l.name} ${formatMoney(l.cents)}（${ownerLabel(l.owner)}${l.category ? `・${l.category}` : ""}）`).join("、");
 }
 
 const ACTION_LABEL = { create: "新增", update: "修改", delete: "刪除", restore: "復原" };
 
+/** 不是付款人時，拿掉付款人個人部分的變動（第 5.7 節） */
+function visibleChanges(changes, raw) {
+  if (raw.kind !== "expense" || raw.paidBy === me()) return changes;
+  const payer = raw.paidBy;
+  const hidesPayer = raw.payerPersonalCents > 0 || changes.some((c) => c.field === "personal" && c.personUid === payer);
+  const keep = (lines) => (lines || []).filter((l) => l.owner !== payer);
+  return changes.flatMap((c) => {
+    if (c.field === "personal") return c.personUid === me() ? [c] : [];
+    if (c.field === "totalCents" && hidesPayer) return [];
+    if (c.field === "lines") {
+      const from = keep(c.from);
+      const to = keep(c.to);
+      return JSON.stringify(from) === JSON.stringify(to) ? [] : [{ ...c, from, to }];
+    }
+    return [c];
+  });
+}
+
 async function loadHistory(entry, container) {
+  const raw = findRaw(entry.id) ?? entry;
   try {
     const snap = await fb.getDocs(fb.collection(db, "entries", entry.id, "history"));
     const rows = snap.docs.map((d) => d.data({ serverTimestamps: "estimate" })).sort((a, b) => ms(b.at) - ms(a.at));
@@ -841,7 +1088,12 @@ async function loadHistory(entry, container) {
       h("time", {}, timeText(r.at)),
       h("div", {},
         `${nameOf(r.by)}${ACTION_LABEL[r.action] ?? r.action}`,
-        (r.changes || []).map((c) => h("span", { class: "change" }, changeText(c, entry.kind))),
+        (() => {
+          const all = r.changes || [];
+          const shown = visibleChanges(all, raw);
+          if (r.action === "update" && all.length && !shown.length) return h("span", { class: "change" }, "（修改了你看不到的部分）");
+          return shown.map((c) => h("span", { class: "change" }, changeText(c, entry.kind)));
+        })(),
       ),
     ))));
   } catch {
@@ -870,10 +1122,10 @@ function renderEntry() {
   } else {
     const myP = e.paidBy === me() ? e.payerPersonalCents : e.otherPersonalCents;
     const otherP = e.paidBy === me() ? e.otherPersonalCents : e.payerPersonalCents;
-    rows.push(["付款人", nameOf(e.paidBy)], ["總金額", formatMoney(e.totalCents)]);
+    rows.push(["付款人", nameOf(e.paidBy)], [e.partial ? "你看得到的金額" : "總金額", formatMoney(e.totalCents)], ["分類", e.category || UNCATEGORIZED]);
     if (myP && !e.lines?.length) rows.push(["你的個人用品", formatMoney(myP)]);
     if (otherP && !e.lines?.length) rows.push([`${otherName()}的個人用品`, formatMoney(otherP)]);
-    for (const l of e.lines || []) rows.push([l.name, `${formatMoney(l.cents)}（${ownerLabel(l.owner)}）`]);
+    for (const l of e.lines || []) rows.push([l.name, `${formatMoney(l.cents)}（${ownerLabel(l.owner)}${l.category ? `・${l.category}` : ""}）`]);
     if (e.lines?.length) {
       const rest = e.totalCents - e.lines.reduce((a, l) => a + l.cents, 0);
       if (rest > 0) rows.push(["其他", formatMoney(rest)]);
@@ -883,7 +1135,10 @@ function renderEntry() {
   }
   if (e.deletedAt) rows.push(["狀態", `${nameOf(e.deletedBy)}於 ${timeText(e.deletedAt)} 刪除`]);
 
-  const actions = e.deletedAt
+  const editable = canEdit(e);
+  const actions = !editable
+    ? h("p", { class: "muted small" }, `這筆含有${nameOf(e.paidBy)}的個人部分，只有${nameOf(e.paidBy)}能修改或刪除。`)
+    : e.deletedAt
     ? h("div", { class: "actions" }, h("button", { class: "btn primary", type: "button", "data-save": "", onclick: () => restore(e.id) }, "復原"))
     : h("div", { class: "actions" },
       h("a", { class: "btn primary", href: isRepay ? `#repay/${e.id}` : `#edit/${e.id}` }, "修改"),
@@ -919,7 +1174,7 @@ function balanceTicket(net) {
 
 function renderRepay() {
   const page = $("page-repay");
-  const editing = S.routeId ? findEntry(S.routeId) : null;
+  const editing = S.routeId ? findRaw(S.routeId) : null;
   const head = h("div", { class: "page-head" }, h("h1", {}, editing ? "修改還款" : "還款"),
     editing ? h("a", { class: "btn", href: `#entry/${editing.id}` }, "取消") : null);
   if (!S.entriesLoaded) { page.replaceChildren(head, loadingBlock()); return; }
@@ -1037,16 +1292,16 @@ function renderRepay() {
   syncSaveButtons();
 }
 
-// ---------- 我的花費 ----------
+// ---------- 日期篩選（我的花費、消費分析共用）----------
 
-function applySpendPreset(preset) {
-  const f = S.spend;
+function applyPreset(f, preset) {
   f.preset = preset;
   f.error = "";
-  if (preset === "month" || preset === "last") {
-    const r = monthRange(preset === "month" ? 0 : -1);
-    f.from = r.from;
-    f.to = r.to;
+  const r = { week: () => weekRange(0), lastweek: () => weekRange(-1), month: () => monthRange(0), last: () => monthRange(-1) }[preset];
+  if (r) {
+    const range = r();
+    f.from = range.from;
+    f.to = range.to;
   } else if (preset === "all") {
     f.from = "";
     f.to = "";
@@ -1054,6 +1309,41 @@ function applySpendPreset(preset) {
   f.draftFrom = f.from;
   f.draftTo = f.to;
 }
+
+function dateControls(f, rerender, idPrefix) {
+  const onDate = (key) => (ev) => {
+    f[key] = ev.target.value;
+    if (f.draftFrom && f.draftTo && f.draftFrom > f.draftTo) {
+      f.error = "開始日期不能晚於結束日期。";
+    } else if (!f.draftFrom || !f.draftTo) {
+      f.error = "請選擇開始和結束日期。";
+    } else {
+      f.error = "";
+      f.preset = "custom";
+      f.from = f.draftFrom;
+      f.to = f.draftTo;
+    }
+    rerender();
+  };
+  const presetBtn = (key, label) => h("button", {
+    class: "btn", type: "button", "aria-pressed": String(f.preset === key),
+    onclick: () => { applyPreset(f, key); rerender(); },
+  }, label);
+  return [
+    h("div", { class: "presets" }, presetBtn("week", "本週"), presetBtn("lastweek", "上週"), presetBtn("month", "本月"), presetBtn("last", "上月"), presetBtn("all", "全部")),
+    h("div", { class: "date-range" },
+      field("開始日期", h("input", { type: "date", id: `${idPrefix}-from`, value: f.draftFrom, onchange: onDate("draftFrom") })),
+      field("結束日期", h("input", { type: "date", id: `${idPrefix}-to`, value: f.draftTo, onchange: onDate("draftTo") })),
+    ),
+    f.error ? h("p", { class: "error", role: "alert" }, f.error) : null,
+  ];
+}
+
+function ensurePreset(f) {
+  if (!f.from && !f.to && f.preset === "month") applyPreset(f, "month");
+}
+
+// ---------- 我的花費 ----------
 
 async function copyText(text) {
   try {
@@ -1075,38 +1365,19 @@ async function copyText(text) {
 function renderSpend() {
   const page = $("page-spend");
   const f = S.spend;
-  if (!f.from && !f.to && f.preset === "month") applySpendPreset("month");
+  ensurePreset(f);
   const head = h("div", { class: "page-head" }, h("h1", {}, "我的花費"));
   if (!S.entriesLoaded) { page.replaceChildren(head, loadingBlock()); return; }
 
-  const rows = spendRows(S.entries, me(), f.from, f.to);
+  const rows = sortSpendRows(spendRows(views(), me(), f.from, f.to), f.sort);
   const totalCents = rows.reduce((sum, r) => sum + r.cents, 0);
   let range;
   if (f.preset === "all") {
-    range = rows.length ? `${slashDate(rows[0].date)} – ${slashDate(rows[rows.length - 1].date)}` : "全部日期";
+    const dates = rows.map((r) => r.date).sort();
+    range = rows.length ? `${slashDate(dates[0])} – ${slashDate(dates[dates.length - 1])}` : "全部日期";
   } else {
     range = `${slashDate(f.from)} – ${slashDate(f.to)}`;
   }
-
-  const onDate = (key) => (ev) => {
-    f[key] = ev.target.value;
-    if (f.draftFrom && f.draftTo && f.draftFrom > f.draftTo) {
-      f.error = "開始日期不能晚於結束日期。";
-    } else if (!f.draftFrom || !f.draftTo) {
-      f.error = "請選擇開始和結束日期。";
-    } else {
-      f.error = "";
-      f.preset = "custom";
-      f.from = f.draftFrom;
-      f.to = f.draftTo;
-    }
-    renderSpend();
-  };
-
-  const presetBtn = (key, label) => h("button", {
-    class: "btn", type: "button", "aria-pressed": String(f.preset === key),
-    onclick: () => { applySpendPreset(key); renderSpend(); },
-  }, label);
 
   const copyBtn = h("button", {
     class: "btn primary wide", type: "button", disabled: !rows.length,
@@ -1116,11 +1387,26 @@ function renderSpend() {
     },
   }, "複製表格");
 
+  const sortHead = (key, label, cls) => {
+    const active = f.sort.key === key;
+    const mark = active ? (f.sort.dir === "asc" ? " ▲" : " ▼") : "";
+    const sortName = active ? (f.sort.dir === "asc" ? "ascending" : "descending") : "none";
+    return h("th", { class: cls, "aria-sort": sortName }, h("button", {
+      class: "sort-btn", type: "button",
+      onclick: () => {
+        if (active) f.sort = { key, dir: f.sort.dir === "asc" ? "desc" : "asc" };
+        else f.sort = { key, dir: key === "amount" ? "desc" : "asc" };
+        renderSpend();
+      },
+    }, label + mark));
+  };
+
   const table = rows.length
     ? h("div", { class: "table-wrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "日期"), h("th", {}, "項目"), h("th", {}, "細項"), h("th", { class: "num" }, "金額"))),
+      h("thead", {}, h("tr", {}, sortHead("date", "日期"), h("th", {}, "項目"), h("th", {}, "細項"), h("th", {}, "分類"), sortHead("amount", "金額", "num"))),
       h("tbody", {}, rows.map((r) => h("tr", {},
-        h("td", { class: "date" }, r.date), h("td", { class: "item" }, r.item), h("td", { class: "item" }, r.detail), h("td", { class: "num" }, centsPlain(r.cents)),
+        h("td", { class: "date" }, h("span", { class: "d-full" }, r.date), h("span", { class: "d-short" }, shortDate(r.date))), h("td", { class: "item" }, r.item), h("td", { class: "item" }, r.detail),
+        h("td", { class: "cat" }, r.category), h("td", { class: "num" }, centsPlain(r.cents)),
       ))),
     ))
     : h("div", { class: "table-wrap" }, h("p", { class: "muted empty" }, "這段期間沒有花費"));
@@ -1133,12 +1419,7 @@ function renderSpend() {
           h("div", { class: "spend-range" }, range),
           h("div", { class: "spend-total" }, `總金額 ${formatMoney(totalCents)}`),
         ),
-        h("div", { class: "presets" }, presetBtn("month", "本月"), presetBtn("last", "上月"), presetBtn("all", "全部")),
-        h("div", { class: "date-range" },
-          field("開始日期", h("input", { type: "date", id: "s-from", value: f.draftFrom, onchange: onDate("draftFrom") })),
-          field("結束日期", h("input", { type: "date", id: "s-to", value: f.draftTo, onchange: onDate("draftTo") })),
-        ),
-        f.error ? h("p", { class: "error", role: "alert" }, f.error) : null,
+        ...dateControls(f, renderSpend, "s"),
         copyBtn,
       ),
       table,
@@ -1146,16 +1427,129 @@ function renderSpend() {
   );
 }
 
+// ---------- 消費分析 ----------
+
+const CATEGORY_COLORS = {
+  飲食: "#a0522d", 日用品: "#5f8a52", 交通: "#3f6f91", 房租水電: "#7a5c8a", 通訊: "#b8901d",
+  衣物: "#b9637a", 醫療: "#2f857d", 娛樂: "#d07b35", 其他: "#8c7a6b", [UNCATEGORIZED]: "#bfae9c",
+};
+const SMALL_LABEL = "較少的分類";
+const SMALL_COLOR = "#a89886";
+
+function pieSlices(totals) {
+  const sum = totals.reduce((a, t) => a + t.cents, 0);
+  const small = totals.filter((t) => t.cents * 100 < sum * 3);
+  if (small.length < 2) return totals.map((t) => ({ ...t, color: CATEGORY_COLORS[t.category] }));
+  const big = totals.filter((t) => t.cents * 100 >= sum * 3).map((t) => ({ ...t, color: CATEGORY_COLORS[t.category] }));
+  return [...big, { category: SMALL_LABEL, cents: small.reduce((a, t) => a + t.cents, 0), color: SMALL_COLOR }];
+}
+
+function pieChart(totals, sum) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 200 200");
+  svg.setAttribute("class", "pie");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", totals.map((t) => `${t.category} ${formatMoney(t.cents)}`).join("，"));
+  const R = 72;
+  const C = 2 * Math.PI * R;
+  let acc = 0;
+  for (const t of pieSlices(totals)) {
+    const len = (t.cents / sum) * C;
+    const c = document.createElementNS(NS, "circle");
+    c.setAttribute("cx", "100");
+    c.setAttribute("cy", "100");
+    c.setAttribute("r", String(R));
+    c.setAttribute("fill", "none");
+    c.setAttribute("stroke", t.color);
+    c.setAttribute("stroke-width", "40");
+    c.setAttribute("stroke-dasharray", `${len} ${C - len}`);
+    c.setAttribute("stroke-dashoffset", String(-acc));
+    c.setAttribute("transform", "rotate(-90 100 100)");
+    svg.append(c);
+    acc += len;
+  }
+  return svg;
+}
+
+function renderAnalysis() {
+  const page = $("page-analysis");
+  const f = S.analysis;
+  ensurePreset(f);
+  const head = h("div", { class: "page-head" }, h("h1", {}, "消費分析"));
+  if (!S.entriesLoaded) { page.replaceChildren(head, loadingBlock()); return; }
+
+  const today = localDate();
+  const rows = spendRows(views(), me(), f.from, f.to);
+  const sum = rows.reduce((a, r) => a + r.cents, 0);
+  const stats = weekStats(rows, f.from, f.to, today);
+  const range = f.preset === "all"
+    ? (stats.from ? `${slashDate(stats.from)} – ${slashDate(stats.to)}` : "全部日期")
+    : `${slashDate(f.from)} – ${slashDate(f.to)}`;
+
+  const summary = h("div", { class: "spend-head analysis-head" },
+    h("div", { class: "spend-range" }, range),
+    h("div", { class: "analysis-figures" },
+      h("div", {}, h("div", { class: "figure-label" }, "總金額"), h("div", { class: "spend-total" }, formatMoney(sum))),
+      h("div", {}, h("div", { class: "figure-label" }, "週平均"),
+        stats.avg === null
+          ? h("div", { class: "figure-note" }, "還沒有完整的一週")
+          : [h("div", { class: "spend-total" }, formatMoney(stats.avg)), h("div", { class: "figure-note" }, `以 ${stats.complete} 個完整週計算`)]),
+    ),
+  );
+
+  let categoryCard;
+  let weekCard;
+  if (!rows.length) {
+    categoryCard = h("div", { class: "card" }, h("p", { class: "muted empty" }, "這段期間沒有花費"));
+    weekCard = null;
+  } else {
+    const totals = categoryTotals(rows);
+    categoryCard = h("div", { class: "card" },
+      h("h2", {}, "分類"),
+      h("div", { class: "pie-wrap" },
+        pieChart(totals, sum),
+        h("ul", { class: "legend" }, totals.map((t) => h("li", {},
+          h("span", { class: "swatch", style: `background:${CATEGORY_COLORS[t.category] || SMALL_COLOR}` }),
+          h("span", { class: "legend-name" }, t.category),
+          h("span", { class: "legend-amount" }, formatMoney(t.cents)),
+          h("span", { class: "legend-pct" }, `${Math.round((t.cents * 100) / sum)}%`),
+        ))),
+      ),
+    );
+    const weeks = stats.weeks.filter((w) => w.start <= today);
+    const max = Math.max(1, ...weeks.map((w) => w.cents));
+    weekCard = h("div", { class: "card" },
+      h("h2", {}, "每週花費"),
+      h("ul", { class: "weeks" }, weeks.map((w) => h("li", { class: w.complete ? "" : "partial" },
+        h("span", { class: "week-label" }, `${shortDate(w.start)}–${shortDate(w.end)}`),
+        h("span", { class: "week-bar", "aria-hidden": "true" }, h("span", { style: `width:${(w.cents / max) * 100}%` })),
+        h("span", { class: "week-amount" }, formatMoney(w.cents)),
+        w.complete ? null : h("span", { class: "week-note" }, "未滿 7 天，不計入平均"),
+      ))),
+    );
+  }
+
+  page.replaceChildren(
+    head,
+    h("div", { class: "analysis-layout" },
+      h("div", { class: "stack" }, summary, ...dateControls(f, renderAnalysis, "a")),
+      h("div", { class: "stack" }, categoryCard, weekCard),
+    ),
+  );
+}
+
 // ---------- 設定 ----------
 
 function exportCsv() {
-  const header = ["日期", "類型", "項目", "付款人", "細項", "總金額", "付款人個人", "對方個人", "共同金額", "對方應付", "備註", "狀態", "建立者", "建立時間", "最後修改者", "最後修改時間"];
+  const header = ["日期", "類型", "項目", "分類", "付款人", "細項", "總金額", "付款人個人", "對方個人", "共同金額", "對方應付", "備註", "狀態", "建立者", "建立時間", "最後修改者", "最後修改時間"];
   const nick = (uid) => (uid ? memberName(uid) : "");
   const iso = (ts) => (ts?.toDate ? `${localDate(ts.toDate())} ${ts.toDate().toTimeString().slice(0, 8)}` : "");
-  const lines = [...S.entries].sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt)).map((e) => {
+  const lines = [...views()].sort((a, b) => a.date.localeCompare(b.date) || ms(a.createdAt) - ms(b.createdAt)).map((e) => {
     const expense = e.kind === "expense";
     return [
-      e.date, expense ? "消費" : "還款", e.item, nick(e.paidBy), (e.lines || []).map((l) => `${l.name} ${centsPlain(l.cents)}（${l.owner === "shared" ? "共同" : nick(l.owner) || "對方"}）`).join("；"), centsPlain(e.totalCents),
+      e.date, expense ? "消費" : "還款", e.item, expense ? e.category || UNCATEGORIZED : "", nick(e.paidBy),
+      (e.lines || []).map((l) => `${l.name} ${centsPlain(l.cents)}（${l.owner === "shared" ? "共同" : nick(l.owner) || "對方"}${l.category ? `・${l.category}` : ""}）`).join("；"), centsPlain(e.totalCents),
       expense ? centsPlain(e.payerPersonalCents) : "", expense ? centsPlain(e.otherPersonalCents) : "",
       expense ? centsPlain(sharedCents(e)) : "", expense ? centsPlain(owedCents(e)) : "", e.note || "",
       e.deletedAt ? "已刪除" : "有效", nick(e.createdBy), iso(e.createdAt), nick(e.updatedBy), iso(e.updatedAt),
@@ -1169,6 +1563,55 @@ function exportCsv() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   toast(`已匯出 ${lines.length} 筆`);
+}
+
+/** 自動補分類：只處理自己看得到、能修改，而且還沒有分類的帳目（第 5.8 節） */
+function categoryFillPlan() {
+  const learned = buildLearned(views());
+  const plan = [];
+  for (const e of S.entries) {
+    if (e.kind !== "expense" || e.deletedAt || !isVisibleTo(e, me()) || !canEditBy(e, me())) continue;
+    const lines = e.lines || [];
+    if (e.category && lines.every((l) => l.category)) continue;
+    const { entryCat, lineCats } = autoCategories(e.item, lines, learned, e.category || null);
+    const update = {};
+    const changes = [];
+    if (!e.category) {
+      update.category = entryCat;
+      changes.push({ field: "category", from: null, to: entryCat });
+    }
+    if (lines.some((l) => !l.category)) {
+      update.lines = lines.map((l, i) => (l.category ? l : { ...l, category: lineCats[i] }));
+      changes.push({ field: "lines", from: lines, to: update.lines });
+    }
+    plan.push({ id: e.id, update, changes });
+  }
+  return plan;
+}
+
+async function fillCategories() {
+  const plan = categoryFillPlan();
+  if (!plan.length) { toast("沒有需要補分類的帳目"); return; }
+  const ok = await confirmDialog({
+    title: "自動補上分類？",
+    body: `會為 ${plan.length} 筆沒有分類的帳目補上建議分類。已經選好的分類不會改變，之後仍可手動修改。`,
+    ok: "補上分類",
+  });
+  if (!ok) return;
+  try {
+    for (let i = 0; i < plan.length; i += 200) {
+      const batch = fb.writeBatch(db);
+      for (const item of plan.slice(i, i + 200)) {
+        const ref = entryRef(item.id);
+        batch.update(ref, { ...item.update, updatedBy: me(), updatedAt: fb.serverTimestamp() });
+        batch.set(fb.doc(fb.collection(db, "entries", item.id, "history")), historyRecord("update", item.changes));
+      }
+      await withTimeout(batch.commit());
+    }
+    toast(`已為 ${plan.length} 筆帳目補上分類`);
+  } catch (err) {
+    toast(saveErrorText(err));
+  }
 }
 
 function renderSettings() {
@@ -1197,10 +1640,19 @@ function renderSettings() {
           syncSaveButtons();
         },
       }, field("你的暱稱", input, "對方會看到這個名稱。"), errorEl, h("div", { class: "form-actions" }, saveBtn)),
+      (() => {
+        const pending = S.entriesLoaded ? categoryFillPlan().length : 0;
+        return h("div", { class: "card stack" },
+          h("h2", {}, "分類"),
+          h("p", { class: "muted small" }, pending ? `有 ${pending} 筆帳目還沒有分類。` : "所有帳目都已有分類。"),
+          h("button", { class: "btn wide", type: "button", "data-save": "", "data-invalid": pending ? "" : "1", onclick: fillCategories }, "自動補上分類"),
+        );
+      })(),
       h("div", { class: "card stack" },
         h("h2", {}, "備份"),
-        h("p", { class: "muted small" }, `目前共 ${S.entries.length} 筆帳目（包含已刪除）。`),
-        h("button", { class: "btn wide", type: "button", disabled: !S.entriesLoaded || !S.entries.length, onclick: exportCsv }, "匯出全部帳目（CSV）"),
+        h("p", { class: "muted small" }, `目前共 ${views().length} 筆帳目（包含已刪除）。`),
+        h("button", { class: "btn wide", type: "button", disabled: !S.entriesLoaded || !views().length, onclick: exportCsv }, "匯出帳目（CSV）"),
+        h("p", { class: "muted small" }, "只包含你看得到的內容。"),
       ),
       h("p", { class: "muted small" }, `目前登入：${S.user?.email ?? ""}`),
     ),
@@ -1282,8 +1734,8 @@ function updateBanner() {
   el.hidden = !text;
 }
 
-const PAGE_OF = { home: "home", add: "form", edit: "form", entry: "entry", repay: "repay", history: "history", spend: "spend", settings: "settings" };
-const NAV_OF = { home: "home", add: "home", edit: "history", entry: "history", repay: "repay", history: "history", spend: "spend", settings: "settings" };
+const PAGE_OF = { home: "home", add: "form", edit: "form", entry: "entry", repay: "repay", history: "history", spend: "spend", analysis: "analysis", settings: "settings" };
+const NAV_OF = { home: "home", add: "home", edit: "history", entry: "history", repay: "repay", history: "history", spend: "spend", analysis: "analysis", settings: "settings" };
 
 function parseRoute() {
   const [name, id] = (location.hash || "#home").slice(1).split("/");
@@ -1308,8 +1760,8 @@ function render() {
   parseRoute();
   showPage(PAGE_OF[S.route]);
   document.body.classList.toggle("page-narrow", ["add", "edit", "repay", "settings"].includes(S.route));
-  document.body.classList.toggle("page-wide", S.route === "spend");
-  document.querySelectorAll("#nav a").forEach((a) => {
+  document.body.classList.toggle("page-wide", S.route === "spend" || S.route === "analysis");
+  document.querySelectorAll("[data-nav]").forEach((a) => {
     const current = a.dataset.nav === NAV_OF[S.route];
     a.classList.toggle("current", current);
     if (current) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
@@ -1319,6 +1771,7 @@ function render() {
   if (r === "home") renderHome();
   else if (r === "history") renderHistory();
   else if (r === "spend") renderSpend();
+  else if (r === "analysis") renderAnalysis();
   else if (r === "settings") { if (!S.formDirty && !isTyping("set-name")) renderSettings(); }
   else if (r === "entry") renderEntry();
   else if (r === "repay") {
@@ -1336,9 +1789,9 @@ function render() {
       if (!S.entriesLoaded) {
         $("page-form").replaceChildren(loadingBlock());
       } else if (S.formKey !== key && !S.formDirty) {
-        const e = findEntry(S.routeId);
+        const e = findRaw(S.routeId);
         S.formKey = key;
-        if (e && e.kind === "expense" && !e.deletedAt) renderExpenseForm(e);
+        if (e && e.kind === "expense" && !e.deletedAt && isVisibleTo(e, me()) && canEditBy(e, me())) renderExpenseForm(e);
         else $("page-form").replaceChildren(h("h1", {}, "這筆帳不能修改"), h("a", { class: "btn", href: "#history" }, "回到歷史紀錄"));
       }
     }
