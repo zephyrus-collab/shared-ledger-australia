@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memosaic 影片壓縮測試</title>
+<style>
+/* Layout idea: one column tool. Pick a file, pick a quality, run, then compare and copy the numbers. */
+:root {
+  color-scheme: light;
+  --bg: #f4efe6;
+  --panel: #fffdf8;
+  --ink: #3b332c;
+  --ink-soft: #7a6d60;
+  --line: #ddd2c0;
+  --cover: #2e3f5e;
+  --accent: #c2553f;
+  --good: #2f7a55;
+  --warn: #9a6a12;
+  --ui: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: var(--ui); font-size: 16px; line-height: 1.6; }
+main { max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; display: flex; flex-direction: column; gap: 18px; }
+h1 { font-size: 24px; margin: 0; color: var(--cover); text-wrap: balance; }
+h2 { font-size: 16px; margin: 0 0 10px; color: var(--cover); }
+p { margin: 0; }
+.lead { color: var(--ink-soft); font-size: 15px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+.card[hidden] { display: none; }
+.btn, .filebtn {
+  font: inherit; font-weight: 600; min-height: 46px; padding: 8px 18px; border-radius: 8px; border: 1px solid transparent;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; text-align: center;
+}
+.filebtn { background: var(--cover); color: #fff; position: relative; width: 100%; }
+.filebtn input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
+.btn.go { background: var(--accent); color: #fff; }
+.btn.plain { background: #fff; border-color: var(--line); color: var(--ink); font-weight: 500; }
+.btn[disabled] { opacity: .45; cursor: default; }
+.btn[hidden] { display: none; }
+.btn:focus-visible, .filebtn:focus-within, .opt:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-top: 12px; }
+.kv div { background: #f6f0e4; border-radius: 8px; padding: 8px 10px; }
+.kv span { display: block; font-size: 12.5px; color: var(--ink-soft); }
+.kv b { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.opts { display: grid; gap: 8px; }
+.opt { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; cursor: pointer; background: #fff; }
+.opt input { margin-top: 5px; accent-color: var(--accent); }
+.opt b { display: block; }
+.opt small { color: var(--ink-soft); font-size: 13.5px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.bar { height: 12px; background: #eadfcd; border-radius: 99px; overflow: hidden; margin: 10px 0 6px; }
+.bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+.status { font-size: 14.5px; color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+.msg { border-radius: 8px; padding: 10px 12px; font-size: 14.5px; margin-top: 10px; }
+.msg[hidden] { display: none; }
+.msg.err { background: #fbe9e5; color: #8a2e1e; }
+.msg.warn { background: #fbf1d8; color: var(--warn); }
+.msg.ok { background: #e3f1e8; color: var(--good); }
+.players { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.players figure { margin: 0; }
+.players figcaption { font-size: 13.5px; color: var(--ink-soft); margin-bottom: 4px; }
+video { width: 100%; max-height: 60vh; background: #1d1a17; border-radius: 8px; display: block; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--ink-soft); font-weight: 500; font-size: 12.5px; }
+textarea { width: 100%; min-height: 120px; font: 13px/1.5 ui-monospace, Consolas, monospace; border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-top: 10px; color: var(--ink); background: #fff; }
+textarea[hidden] { display: none; }
+.device { font-size: 12.5px; color: var(--ink-soft); overflow-wrap: anywhere; }
+@media (max-width: 600px) { .players { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>影片壓縮測試</h1>
+    <p class="lead">選一支影片，在這台裝置上壓縮，看花多久、變多小、畫質能不能接受。影片不會上傳，也不會儲存。</p>
+  </header>
+
+  <div class="msg err" id="unsupported" hidden></div>
+
+  <section class="card">
+    <h2>1. 選一支影片</h2>
+    <label class="filebtn">選擇影片
+      <input type="file" id="file" accept="video/*">
+    </label>
+    <div class="kv" id="info" hidden>
+      <div><span>原檔大小</span><b id="i-size">-</b></div>
+      <div><span>長度</span><b id="i-dur">-</b></div>
+      <div><span>解析度</span><b id="i-res">-</b></div>
+      <div><span>影像格式</span><b id="i-vc">-</b></div>
+      <div><span>聲音格式</span><b id="i-ac">-</b></div>
+    </div>
+    <div class="msg err" id="file-err" hidden></div>
+  </section>
+
+  <section class="card" id="step2" hidden>
+    <h2>2. 選畫質，開始壓縮</h2>
+    <div class="opts" role="radiogroup" aria-label="畫質設定">
+      <label class="opt"><input type="radio" name="q" value="high"><span><b>高畫質</b><small>1080p，每分鐘約 45 MB</small></span></label>
+      <label class="opt"><input type="radio" name="q" value="std" checked><span><b>標準</b><small>1080p，每分鐘約 27 MB</small></span></label>
+      <label class="opt"><input type="radio" name="q" value="small"><span><b>省空間</b><small>720p，每分鐘約 16 MB</small></span></label>
+    </div>
+    <div class="row">
+      <button type="button" class="btn go" id="run">開始壓縮</button>
+      <button type="button" class="btn plain" id="cancel" hidden>取消</button>
+    </div>
+    <div id="prog" hidden>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="bar"><i id="bar-i"></i></div>
+      <p class="status" id="status" aria-live="polite"></p>
+    </div>
+    <div class="msg warn" id="run-warn" hidden></div>
+    <div class="msg err" id="run-err" hidden></div>
+    <p class="status" style="margin-top:10px">壓縮時請保持這個畫面開著，手機不要鎖屏或切到別的 app。</p>
+  </section>
+
+  <section class="card" id="step3" hidden>
+    <h2>3. 比較畫質</h2>
+    <div class="msg ok" id="summary"></div>
+    <div class="players" style="margin-top:12px">
+      <figure><figcaption>原檔</figcaption><video id="v-src" controls playsinline preload="metadata"></video></figure>
+      <figure><figcaption id="cap-out">壓縮後</figcaption><video id="v-out" controls playsinline preload="metadata"></video></figure>
+    </div>
+    <div class="row">
+      <button type="button" class="btn plain" id="both">兩邊同時播放</button>
+    </div>
+    <p class="status" style="margin-top:8px">原檔那一邊如果是黑畫面或無法播放，代表這個瀏覽器不支援原檔的格式，這也是需要轉檔的原因；請看壓縮後那一邊能不能正常播放、有沒有聲音。</p>
+  </section>
+
+  <section class="card" id="step4" hidden>
+    <h2>4. 測試結果</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>畫質</th><th>影片長度</th><th>花費時間</th><th>速度</th><th>原檔</th><th>壓縮後</th><th>每分鐘</th><th>聲音</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button type="button" class="btn go" id="copy">複製結果</button>
+    </div>
+    <p class="status" id="copy-msg" aria-live="polite" style="margin-top:8px">試完後按「複製結果」，把內容貼給 Claude。</p>
+    <textarea id="copy-box" readonly hidden aria-label="測試結果文字"></textarea>
+  </section>
+
+  <p class="device" id="device"></p>
+</main>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const PRESETS = {
+  high:  { label: "高畫質", long: 1920, bitrate: 6_000_000 },
+  std:   { label: "標準",   long: 1920, bitrate: 3_500_000 },
+  small: { label: "省空間", long: 1280, bitrate: 2_000_000 },
+};
+const state = { file: null, meta: null, srcUrl: null, outUrl: null, running: null, results: [] };
+let MB = null;
+
+const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + " MB";
+const dur = (s) => { s = Math.round(s); return Math.floor(s / 60) + " 分 " + String(s % 60).padStart(2, "0") + " 秒"; };
+const show = (el, text, on = true) => { el.hidden = !on; if (text != null) el.textContent = text; };
+
+$("device").textContent = "裝置資訊：" + navigator.userAgent;
+
+async function boot() {
+  if (!("VideoEncoder" in window) || !("VideoDecoder" in window)) {
+    show($("unsupported"), "這個瀏覽器不支援在裝置上壓縮影片（缺少 WebCodecs）。請把這個訊息和最下方的裝置資訊告訴 Claude，或換一個較新的瀏覽器再試。");
+    return;
+  }
+  try {
+    MB = await import("/vendor/mediabunny.min.mjs");
+  } catch (e) {
+    show($("unsupported"), "壓縮元件載入失敗，請確認網路連線後重新整理。（" + (e && e.message ? e.message : e) + "）");
+  }
+}
+const ready = boot();
+
+$("file").addEventListener("change", async (ev) => {
+  const f = ev.target.files[0];
+  ev.target.value = "";
+  if (!f) return;
+  await ready;
+  show($("file-err"), "", false); show($("step3"), null, false);
+  state.file = f; state.meta = null;
+  if (state.srcUrl) URL.revokeObjectURL(state.srcUrl);
+  state.srcUrl = URL.createObjectURL(f);
+  $("i-size").textContent = mb(f.size);
+  ["i-dur", "i-res", "i-vc", "i-ac"].forEach((id) => { $(id).textContent = "讀取中"; });
+  show($("info"), null, true);
+  if (!MB) return;
+  try {
+    const input = new MB.Input({ source: new MB.BlobSource(f), formats: MB.ALL_FORMATS });
+    const vt = await input.getPrimaryVideoTrack();
+    const at = await input.getPrimaryAudioTrack();
+    const seconds = await input.computeDuration();
+    if (!vt) throw new Error("這個檔案裡找不到影像");
+    state.meta = { seconds, w: vt.displayWidth, h: vt.displayHeight, vc: vt.codec || "未知", ac: at ? (at.codec || "未知") : "無聲音" };
+    $("i-dur").textContent = dur(seconds);
+    $("i-res").textContent = state.meta.w + " × " + state.meta.h;
+    $("i-vc").textContent = state.meta.vc;
+    $("i-ac").textContent = state.meta.ac;
+    show($("step2"), null, true);
+  } catch (e) {
+    show($("file-err"), "讀不了這支影片：" + (e && e.message ? e.message : e) + "。請換一支再試，並把這個訊息告訴 Claude。");
+    show($("step2"), null, false);
+  }
+});
+
+function setRunning(on) {
+  $("run").disabled = on; $("cancel").hidden = !on;
+  document.querySelectorAll('input[name="q"]').forEach((r) => { r.disabled = on; });
+}
+
+$("run").addEventListener("click", async () => {
+  if (!state.file || !state.meta || !MB) return;
+  const key = document.querySelector('input[name="q"]:checked').value, p = PRESETS[key], m = state.meta;
+  show($("run-err"), "", false); show($("run-warn"), "", false);
+  show($("prog"), null, true); setRunning(true);
+  let wake = null;
+  try { if (navigator.wakeLock) wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+  const t0 = performance.now();
+  const tick = setInterval(() => {
+    const el = (performance.now() - t0) / 1000;
+    $("status").textContent = "已進行 " + dur(el) + "，完成 " + $("bar").getAttribute("aria-valuenow") + "%";
+  }, 500);
+  try {
+    const scale = Math.min(1, p.long / Math.max(m.w, m.h));
+    const w = Math.max(2, Math.round(m.w * scale / 2) * 2), h = Math.max(2, Math.round(m.h * scale / 2) * 2);
+    const input = new MB.Input({ source: new MB.BlobSource(state.file), formats: MB.ALL_FORMATS });
+    const output = new MB.Output({ format: new MB.Mp4OutputFormat({ fastStart: "in-memory" }), target: new MB.BufferTarget() });
+    const conv = await MB.Conversion.init({
+      input, output,
+      video: { width: w, height: h, fit: "contain", codec: "avc", bitrate: p.bitrate, frameRate: 30, forceTranscode: true },
+      showWarnings: false,
+    });
+    const dropped = conv.discardedTracks || [];
+    const lostVideo = dropped.some((d) => d.track && d.track.type === "video");
+    const lostAudio = dropped.some((d) => d.track && d.track.type === "audio");
+    if (!conv.isValid || lostVideo) {
+      const why = dropped.map((d) => d.reason).join("、") || "未知原因";
+      throw new Error("這台裝置無法轉換這支影片的影像（" + why + "）");
+    }
+    if (lostAudio) show($("run-warn"), "注意：這台裝置無法處理這支影片的聲音，壓縮後會沒有聲音。請把這個情況告訴 Claude。");
+    conv.onProgress = (x) => {
+      const pct = Math.round(x * 100);
+      $("bar-i").style.width = pct + "%"; $("bar").setAttribute("aria-valuenow", String(pct));
+    };
+    state.running = conv;
+    await conv.execute();
+    const took = (performance.now() - t0) / 1000;
+    const buf = output.target.buffer;
+    if (!buf || !buf.byteLength) throw new Error("沒有產生輸出檔");
+    if (state.outUrl) URL.revokeObjectURL(state.outUrl);
+    state.outUrl = URL.createObjectURL(new Blob([buf], { type: "video/mp4" }));
+    const r = {
+      label: p.label, seconds: m.seconds, took, speed: m.seconds / took, inSize: state.file.size, outSize: buf.byteLength,
+      perMin: buf.byteLength / (m.seconds / 60), audio: m.ac === "無聲音" ? "原本無聲" : (lostAudio ? "遺失" : "保留"),
+      src: m.w + "x" + m.h + " " + m.vc + "/" + m.ac, out: w + "x" + h,
+    };
+    state.results.push(r);
+    $("bar-i").style.width = "100%";
+    $("status").textContent = "完成，共花 " + dur(took);
+    $("summary").textContent = r.label + "：" + dur(r.seconds) + " 的影片花了 " + dur(took) + "（" + r.speed.toFixed(1) + " 倍速），" +
+      mb(r.inSize) + " 變成 " + mb(r.outSize) + "，是原本的 " + Math.round(r.outSize / r.inSize * 100) + "%。";
+    $("cap-out").textContent = "壓縮後（" + r.label + "，" + r.out + "）";
+    $("v-src").src = state.srcUrl; $("v-out").src = state.outUrl;
+    show($("step3"), null, true);
+    renderRows();
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    if (!/cancel/i.test(msg)) {
+      show($("run-err"), "壓縮失敗：" + msg + "。請把這個訊息和最下方的裝置資訊告訴 Claude。");
+      state.results.push({ label: p.label, failed: msg, seconds: m.seconds, inSize: state.file.size, src: m.w + "x" + m.h + " " + m.vc + "/" + m.ac });
+      renderRows();
+    }
+    $("status").textContent = /cancel/i.test(msg) ? "已取消" : "未完成";
+  } finally {
+    clearInterval(tick); state.running = null; setRunning(false);
+    try { if (wake) await wake.release(); } catch (e) {}
+  }
+});
+
+$("cancel").addEventListener("click", async () => {
+  try { if (state.running) await state.running.cancel(); } catch (e) {}
+});
+
+$("both").addEventListener("click", () => {
+  const a = $("v-src"), b = $("v-out");
+  a.currentTime = 0; b.currentTime = 0; a.muted = true;
+  a.play().catch(() => {}); b.play().catch(() => {});
+});
+
+function renderRows() {
+  const body = $("rows");
+  body.textContent = "";
+  state.results.forEach((r) => {
+    const tr = document.createElement("tr");
+    const cells = r.failed
+      ? [r.label, dur(r.seconds), "失敗", "-", mb(r.inSize), "-", "-", "-"]
+      : [r.label, dur(r.seconds), dur(r.took), r.speed.toFixed(1) + " 倍速", mb(r.inSize), mb(r.outSize), mb(r.perMin), r.audio];
+    cells.forEach((c) => { const td = document.createElement("td"); td.textContent = c; tr.appendChild(td); });
+    body.appendChild(tr);
+  });
+  show($("step4"), null, state.results.length > 0);
+}
+
+function resultText() {
+  const lines = ["Memosaic 影片壓縮測試結果", "裝置：" + navigator.userAgent, ""];
+  state.results.forEach((r, i) => {
+    lines.push((i + 1) + ". " + r.label + "｜原檔 " + r.src + "｜長度 " + dur(r.seconds) + "｜" +
+      (r.failed ? "失敗：" + r.failed
+        : "花費 " + dur(r.took) + "（" + r.speed.toFixed(1) + " 倍速）｜" + mb(r.inSize) + " → " + mb(r.outSize) + "（" + r.out + "）｜每分鐘 " + mb(r.perMin) + "｜聲音" + r.audio));
+  });
+  lines.push("", "畫質感受：（請填：可以接受／有點糊／不行）");
+  return lines.join("\n");
+}
+
+$("copy").addEventListener("click", async () => {
+  const text = resultText(), box = $("copy-box");
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copy-msg").textContent = "已複製，貼到和 Claude 的對話裡就可以了。";
+  } catch (e) {
+    box.value = text; box.hidden = false; box.focus(); box.select();
+    $("copy-msg").textContent = "無法自動複製，請長按或全選下面的文字後手動複製。";
+  }
+});
+</script>
+</body>
+</html>

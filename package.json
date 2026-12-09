@@ -1,0 +1,14 @@
+{
+  "name": "memosaic",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.mjs",
+    "test:e2e": "bash test/e2e/run.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.162.0"
+  }
+}
